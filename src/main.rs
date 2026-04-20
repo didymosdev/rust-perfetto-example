@@ -59,23 +59,28 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut session = TracingSession::in_process()?;
     session.setup(&session_config);
+    
+    // CRITICAL: Start the session BEFORE registering tracks 
+    // to ensure the track names are recorded in the trace file.
     session.start_blocking();
+    println!("Tracing session started...");
 
-    // 3. Create the first Root Track
+    // 3. Define the Root Tracks
+    // Use fixed strings for the registration to keep UUIDs stable.
+    // You can change the displayed names later via events if needed.
     let root_track_1 = TrackEventTrack::register_named_track(
-        "🚀 Perfetto Rust Workspace",
-        999,
-        0
+        "Workspace 1", // Internal ID Name
+        999,           // Unique ID
+        0              // Top-level
     )?;
 
-    // 4. Create the SECOND Root Track (Same level, parent = 0)
     let root_track_2 = TrackEventTrack::register_named_track(
-        "🛠️ Hardware Debugger Workspace",
-        2000,
-        0
+        "Workspace 2", // Internal ID Name
+        2000,          // Unique ID
+        0              // Top-level
     )?;
 
-    // 5. Create sub-tracks for both
+    // 4. Create sub-tracks
     let main_pipeline = TrackEventTrack::register_named_track(
         "Main Pipeline", 
         1000, 
@@ -88,33 +93,33 @@ fn main() -> Result<(), Box<dyn Error>> {
         root_track_2.uuid()
     )?;
 
-    // 6. Emit events for both workspaces
-    // First Workspace
-    track_event_begin!("cat1", "System Initialize", |ctx: &mut EventContext| {
+    // 5. Emit events
+    // Tip: If you want to change the name "Workspace 1" to something else,
+    // just edit the string in the register_named_track call above.
+    // If things disappear, make sure you didn't accidentally change the ID (999/2000).
+
+    track_event_begin!("cat1", "Root Event 1", |ctx: &mut EventContext| {
         ctx.set_track(&root_track_1);
     });
-    track_event_begin!("cat1", "Pipeline Start", |ctx: &mut EventContext| {
+    track_event_begin!("cat1", "Pipeline Work", |ctx: &mut EventContext| {
         ctx.set_track(&main_pipeline);
     });
 
-    // Second Workspace (Concurrent events)
-    track_event_begin!("cat1", "Hardware Init", |ctx: &mut EventContext| {
+    track_event_begin!("cat1", "Root Event 2", |ctx: &mut EventContext| {
         ctx.set_track(&root_track_2);
     });
-    track_event_begin!("cat1", "Monitor Spikes", |ctx: &mut EventContext| {
+    track_event_begin!("cat1", "HW Monitor Work", |ctx: &mut EventContext| {
         ctx.set_track(&hw_monitor);
     });
 
     std::thread::sleep(std::time::Duration::from_millis(150));
 
-    // End events
     track_event_end!("cat1", |ctx: &mut EventContext| { ctx.set_track(&hw_monitor); });
     track_event_end!("cat1", |ctx: &mut EventContext| { ctx.set_track(&root_track_2); });
-    
     track_event_end!("cat1", |ctx: &mut EventContext| { ctx.set_track(&main_pipeline); });
     track_event_end!("cat1", |ctx: &mut EventContext| { ctx.set_track(&root_track_1); });
 
-    // 7. Save Trace
+    // 6. Save Trace
     session.stop_blocking();
     let file = Arc::new(Mutex::new(File::create("trace.pftrace")?));
     let file_cloned = Arc::clone(&file);
@@ -124,6 +129,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     file.lock().unwrap().flush()?;
 
-    println!("Success! Created two top-level workspaces in 'trace.pftrace'.");
+    println!("Success! Trace saved to 'trace.pftrace'.");
     Ok(())
 }
