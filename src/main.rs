@@ -3,6 +3,7 @@ use perfetto_sdk::{
     tracing_session::TracingSession,
     track_event::*,
     track_event_begin, track_event_categories, track_event_end,
+    track_event_instant, track_event_counter,
     pb_msg::{PbMsg, PbMsgWriter},
     heap_buffer::HeapBuffer,
     protos::config::{
@@ -18,24 +19,22 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-// Define multiple categories
 track_event_categories! {
     pub mod my_categories {
-        ( "essential", "Critical path events", [ "core" ] ),
-        ( "verbose", "Detailed debug information", [ "debug" ] ),
-        ( "hardware", "Hardware-specific events", [ "hw" ] ),
+        ( "essential", "Core app events", [ "core" ] ),
+        ( "sensor", "Hardware sensor data", [ "hw" ] ),
     }
 }
-
-// The macros look for a module named 'perfetto_te_ns' by default
 use my_categories as perfetto_te_ns;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // 1. Setup SDK
     let producer_args = ProducerInitArgsBuilder::new().backends(Backends::IN_PROCESS);
     Producer::init(producer_args.build());
     TrackEvent::init();
-    perfetto_te_ns::register()?; 
+    perfetto_te_ns::register()?;
 
+    // 2. Setup Session
     let session_config = {
         let writer = PbMsgWriter::new();
         let hb = HeapBuffer::new(writer.stream_writer());
@@ -49,9 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 data_sources.set_config(|ds_cfg: &mut DataSourceConfig| {
                     ds_cfg.set_name("track_event");
                     ds_cfg.set_track_event_config(|te_cfg: &mut TrackEventConfig| {
-                        // ENABLE only these two
-                        te_cfg.set_enabled_categories("essential");
-                        te_cfg.set_enabled_categories("hardware");
+                        te_cfg.set_enabled_categories("*"); // Enable all categories
                     });
                 });
             });
@@ -67,27 +64,58 @@ fn main() -> Result<(), Box<dyn Error>> {
     session.setup(&session_config);
     session.start_blocking();
 
-    let root = TrackEventTrack::register_named_track("My Workspace", 1, 0)?;
+    // 3. Setup Tracks
+    let root = TrackEventTrack::register_named_track("Device Monitor", 1, 0)?;
+    
+    // Register a COUNTER track. This will show up as a graph in the UI.
+    let battery_counter = TrackEventTrack::register_counter_track(
+        "Battery Level (%)", 
+        root.uuid() // Nest it under the Device Monitor
+    )?;
 
-    // 1. Recorded
-    track_event_begin!("essential", "Core Task", |ctx: &mut EventContext| {
+    println!("Recording metrics...");
+
+    track_event_begin!("essential", "Monitoring Loop", |ctx: &mut EventContext| {
         ctx.set_track(&root);
     });
 
-    // 2. Filtered out (not in config)
-    track_event_begin!("verbose", "Hidden Debug Detail", |ctx: &mut EventContext| {
+    // 4. Simulate Counter and Instant Events
+    let mut current_battery = 100;
+    for i in 0..10 {
+        // --- COUNTER EVENT ---
+        // Records a numerical value at this specific point in time.
+        track_event_counter!("sensor", |ctx: &mut EventContext| {
+            ctx.set_track(&battery_counter);
+            ctx.set_counter(TrackEventCounter::Int64(current_battery));
+        });
+
+        // --- INSTANT EVENT ---
+        // Records a point-in-time occurrence.
+        if current_battery == 95 {
+            track_event_instant!("essential", "First Drop Detected", |ctx: &mut EventContext| {
+                ctx.set_track(&root);
+                // Adding Debug Arguments (Key-Value pairs visible in UI)
+                ctx.add_debug_arg("iteration", TrackEventDebugArg::Uint64(i as u64));
+                ctx.add_debug_arg("status", TrackEventDebugArg::String("OK"));
+            });
+        }
+
+        if current_battery < 92 {
+            track_event_instant!("essential", "⚠️ Low Battery Threshold", |ctx: &mut EventContext| {
+                ctx.set_track(&root);
+                ctx.add_debug_arg("priority", TrackEventDebugArg::String("HIGH"));
+            });
+        }
+
+        current_battery -= 2;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    track_event_end!("essential", |ctx: &mut EventContext| {
         ctx.set_track(&root);
     });
-    track_event_end!("verbose", |ctx: &mut EventContext| { ctx.set_track(&root); });
 
-    // 3. Recorded
-    track_event_begin!("hardware", "Read Sensor", |ctx: &mut EventContext| {
-        ctx.set_track(&root);
-    });
-    track_event_end!("hardware", |ctx: &mut EventContext| { ctx.set_track(&root); });
-
-    track_event_end!("essential", |ctx: &mut EventContext| { ctx.set_track(&root); });
-
+    // 5. Cleanup and Save
     session.stop_blocking();
     let file = Arc::new(Mutex::new(File::create("trace.pftrace")?));
     let file_cloned = Arc::clone(&file);
@@ -97,6 +125,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     file.lock().unwrap().flush()?;
 
-    println!("Trace saved! 'verbose' events were automatically filtered out.");
+    println!("Done! Generated 'trace.pftrace' with Counters and Instant events.");
     Ok(())
 }
