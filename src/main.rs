@@ -7,9 +7,13 @@ use perfetto_sdk::{
         trace_config::{TraceConfig, TraceConfigBufferConfig, TraceConfigDataSource},
         track_event::track_event_config::TrackEventConfig,
     },
+    protos::trace::track_event::{
+        process_descriptor::ProcessDescriptorFieldNumber,
+        track_descriptor::TrackDescriptorFieldNumber,
+    },
     tracing_session::TracingSession,
     track_event::*,
-    track_event_begin, track_event_categories, track_event_end,
+    track_event_begin, track_event_categories, track_event_end, track_event_instant,
 };
 use std::{
     error::Error,
@@ -64,7 +68,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     session.start_blocking();
     println!("Tracing session started...");
 
-    // 4. Create Track Hierarchy and Emit Events
+    // 4. Rename the Process Track
+    // This changes the top-level "target/debug/perfetto-rust" name to your custom name.
+    track_event_instant!("cat1", "Rename Process", |ctx: &mut EventContext| {
+        ctx.set_proto_track(&TrackEventProtoTrack {
+            uuid: TrackEventTrack::process_track_uuid(),
+            fields: &[TrackEventProtoField::Nested(
+                TrackDescriptorFieldNumber::Process as u32,
+                &[TrackEventProtoField::Cstr(
+                    ProcessDescriptorFieldNumber::ProcessName as u32,
+                    "Perfetto Rust Workspace",
+                )],
+            )],
+        });
+    });
+
+    // 5. Create Track Hierarchy and Emit Events
     let parent_track = TrackEventTrack::register_named_track(
         "Main Pipeline",
         0,
@@ -98,7 +117,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ctx.set_track(&parent_track);
     });
 
-    // 5. Stop and Save Trace
+    // 6. Stop and Save Trace
     println!("Stopping session and saving trace...");
     session.stop_blocking();
 
