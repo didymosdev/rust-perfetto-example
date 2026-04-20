@@ -69,17 +69,33 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("Tracing session started...");
 
     // 4. Rename the Process Track
-    // This changes the top-level "target/debug/perfetto-rust" name to your custom name.
+    // We set BOTH the TrackDescriptor name AND the ProcessDescriptor process_name
+    // to ensure the UI overrides the default binary path.
     track_event_instant!("cat1", "Rename Process", |ctx: &mut EventContext| {
         ctx.set_proto_track(&TrackEventProtoTrack {
             uuid: TrackEventTrack::process_track_uuid(),
-            fields: &[TrackEventProtoField::Nested(
-                TrackDescriptorFieldNumber::Process as u32,
-                &[TrackEventProtoField::Cstr(
-                    ProcessDescriptorFieldNumber::ProcessName as u32,
+            fields: &[
+                // 1. Set the track name itself
+                TrackEventProtoField::Cstr(
+                    TrackDescriptorFieldNumber::Name as u32,
                     "Perfetto Rust Workspace",
-                )],
-            )],
+                ),
+                // 2. Set the process details
+                TrackEventProtoField::Nested(
+                    TrackDescriptorFieldNumber::Process as u32,
+                    &[
+                        TrackEventProtoField::Cstr(
+                            ProcessDescriptorFieldNumber::ProcessName as u32,
+                            "Perfetto Rust Workspace",
+                        ),
+                        // Also set cmdline to be safe
+                        TrackEventProtoField::Cstr(
+                            ProcessDescriptorFieldNumber::Cmdline as u32,
+                            "perfetto-rust-app",
+                        ),
+                    ],
+                ),
+            ],
         });
     });
 
