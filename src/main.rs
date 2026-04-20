@@ -1,5 +1,22 @@
-use perfetto_sdk::{producer::*, track_event::*, track_event_begin, track_event_categories, track_event_end};
-use std::error::Error;
+use perfetto_sdk::{
+    heap_buffer::HeapBuffer,
+    pb_msg::{PbMsg, PbMsgWriter},
+    producer::*,
+    protos::config::{
+        data_source_config::DataSourceConfig,
+        trace_config::{TraceConfig, TraceConfigBufferConfig, TraceConfigDataSource},
+        track_event::track_event_config::TrackEventConfig,
+    },
+    tracing_session::TracingSession,
+    track_event::*,
+    track_event_begin, track_event_categories, track_event_end,
+};
+use std::{
+    error::Error,
+    fs::File,
+    io::Write,
+    sync::{Arc, Mutex},
+};
 
 track_event_categories! {
     pub mod perfetto_te_ns {
@@ -8,37 +25,55 @@ track_event_categories! {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // 1. Initialize the SDK
-    let producer_args = ProducerInitArgsBuilder::new().backends(Backends::SYSTEM);
+    // 1. Initialize the SDK in In-Process mode
+    let producer_args = ProducerInitArgsBuilder::new().backends(Backends::IN_PROCESS);
     Producer::init(producer_args.build());
     TrackEvent::init();
     perfetto_te_ns::register()?;
 
-    // 2. Create a Parent Track
-    // We use the process track UUID as the parent for the high-level group.
+    // 2. Configure the Tracing Session
+    let session_config = {
+        let writer = PbMsgWriter::new();
+        let hb = HeapBuffer::new(writer.stream_writer());
+        let mut msg = PbMsg::new(&writer).unwrap();
+        {
+            let mut cfg = TraceConfig { msg: &mut msg };
+            cfg.set_buffers(|buf_cfg: &mut TraceConfigBufferConfig| {
+                buf_cfg.set_size_kb(4096);
+            });
+            cfg.set_data_sources(|data_sources: &mut TraceConfigDataSource| {
+                data_sources.set_config(|ds_cfg: &mut DataSourceConfig| {
+                    ds_cfg.set_name("track_event");
+                    ds_cfg.set_track_event_config(|te_cfg: &mut TrackEventConfig| {
+                        te_cfg.set_enabled_categories("cat1");
+                    });
+                });
+            });
+        }
+        msg.finalize();
+        let cfg_size = writer.stream_writer().get_written_size();
+        let mut cfg_buffer: Vec<u8> = vec![0u8; cfg_size];
+        hb.copy_into(&mut cfg_buffer);
+        cfg_buffer
+    };
+
+    let mut session = TracingSession::in_process()?;
+    session.setup(&session_config);
+
+    // 3. Start the session
+    session.start_blocking();
+    println!("Tracing session started...");
+
+    // 4. Create Track Hierarchy and Emit Events
     let parent_track = TrackEventTrack::register_named_track(
-        "Main Pipeline", 
-        0, 
-        TrackEventTrack::process_track_uuid()
+        "Main Pipeline",
+        0,
+        TrackEventTrack::process_track_uuid(),
     )?;
 
-    // 3. Create Sub-tracks (Children of "Main Pipeline")
-    // We use the parent_track's UUID to establish the hierarchy.
-    let worker_a = TrackEventTrack::register_named_track(
-        "Worker A", 
-        1, 
-        parent_track.uuid()
-    )?;
+    let worker_a = TrackEventTrack::register_named_track("Worker A", 1, parent_track.uuid())?;
+    let worker_b = TrackEventTrack::register_named_track("Worker B", 2, parent_track.uuid())?;
 
-    let worker_b = TrackEventTrack::register_named_track(
-        "Worker B", 
-        2, 
-        parent_track.uuid()
-    )?;
-
-    println!("Tracks registered. Emitting events...");
-
-    // 4. Emit events on the hierarchy
     track_event_begin!("cat1", "Pipeline Start", |ctx: &mut EventContext| {
         ctx.set_track(&parent_track);
     });
@@ -46,7 +81,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     track_event_begin!("cat1", "Task A", |ctx: &mut EventContext| {
         ctx.set_track(&worker_a);
     });
-    // ... simulate work ...
+    std::thread::sleep(std::time::Duration::from_millis(100));
     track_event_end!("cat1", |ctx: &mut EventContext| {
         ctx.set_track(&worker_a);
     });
@@ -54,7 +89,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     track_event_begin!("cat1", "Task B", |ctx: &mut EventContext| {
         ctx.set_track(&worker_b);
     });
-    // ... simulate work ...
+    std::thread::sleep(std::time::Duration::from_millis(150));
     track_event_end!("cat1", |ctx: &mut EventContext| {
         ctx.set_track(&worker_b);
     });
@@ -63,7 +98,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         ctx.set_track(&parent_track);
     });
 
-    println!("Events emitted! Open ui.perfetto.dev to view the hierarchy.");
+    // 5. Stop and Save Trace
+    println!("Stopping session and saving trace...");
+    session.stop_blocking();
+
+    let file = Arc::new(Mutex::new(File::create("trace.pftrace")?));
+    let file_cloned = Arc::clone(&file);
+    session.read_trace_blocking(move |data, _end| {
+        let mut f = file_cloned.lock().unwrap();
+        f.write_all(data).expect("Failed to write trace data");
+    });
+    file.lock().unwrap().flush()?;
+
+    println!("Success! Trace saved to 'trace.pftrace'.");
+    println!("To view it: Open https://ui.perfetto.dev/ and upload 'trace.pftrace'.");
 
     Ok(())
 }
