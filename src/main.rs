@@ -1,19 +1,15 @@
 use perfetto_sdk::{
-    heap_buffer::HeapBuffer,
-    pb_msg::{PbMsg, PbMsgWriter},
     producer::*,
+    tracing_session::TracingSession,
+    track_event::*,
+    track_event_begin, track_event_categories, track_event_end,
+    pb_msg::{PbMsg, PbMsgWriter},
+    heap_buffer::HeapBuffer,
     protos::config::{
         data_source_config::DataSourceConfig,
         trace_config::{TraceConfig, TraceConfigBufferConfig, TraceConfigDataSource},
         track_event::track_event_config::TrackEventConfig,
     },
-    protos::trace::track_event::{
-        process_descriptor::ProcessDescriptorFieldNumber,
-        track_descriptor::TrackDescriptorFieldNumber,
-    },
-    tracing_session::TracingSession,
-    track_event::*,
-    track_event_begin, track_event_categories, track_event_end, track_event_instant,
 };
 use std::{
     error::Error,
@@ -29,13 +25,13 @@ track_event_categories! {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // 1. Initialize the SDK in In-Process mode
+    // 1. Initialize the SDK
     let producer_args = ProducerInitArgsBuilder::new().backends(Backends::IN_PROCESS);
     Producer::init(producer_args.build());
     TrackEvent::init();
     perfetto_te_ns::register()?;
 
-    // 2. Configure the Tracing Session
+    // 2. Configure the Session
     let session_config = {
         let writer = PbMsgWriter::new();
         let hb = HeapBuffer::new(writer.stream_writer());
@@ -63,57 +59,40 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut session = TracingSession::in_process()?;
     session.setup(&session_config);
-
-    // 3. Start the session
     session.start_blocking();
-    println!("Tracing session started...");
 
-    // 4. Rename the Process Track
-    // We emit the descriptor multiple times to ensure it "wins" over the default.
-    for _ in 0..3 {
-        track_event_instant!("cat1", "Rename Process", |ctx: &mut EventContext| {
-            ctx.set_proto_track(&TrackEventProtoTrack {
-                uuid: TrackEventTrack::process_track_uuid(),
-                fields: &[
-                    TrackEventProtoField::Cstr(
-                        TrackDescriptorFieldNumber::Name as u32,
-                        "Perfetto Rust Workspace",
-                    ),
-                    TrackEventProtoField::Nested(
-                        TrackDescriptorFieldNumber::Process as u32,
-                        &[
-                            TrackEventProtoField::Cstr(
-                                ProcessDescriptorFieldNumber::ProcessName as u32,
-                                "Perfetto Rust Workspace",
-                            ),
-                            TrackEventProtoField::Cstr(
-                                ProcessDescriptorFieldNumber::Cmdline as u32,
-                                "perfetto-rust-app",
-                            ),
-                        ],
-                    ),
-                ],
-            });
-            // Ensure this packet is flushed immediately
-            ctx.set_flush();
-        });
-    }
-
-    // 5. Create Track Hierarchy and Emit Events
-    let parent_track = TrackEventTrack::register_named_track(
-        "Main Pipeline",
-        0,
-        TrackEventTrack::process_track_uuid(),
+    // 3. Create a Custom Root Track (NOT the process track)
+    // We use a large random ID (999) to ensure it's distinct.
+    // We set its parent to 0 so it's a top-level track.
+    let root_track = TrackEventTrack::register_named_track(
+        "🚀 Perfetto Rust Workspace",
+        999,
+        0
     )?;
 
-    let worker_a = TrackEventTrack::register_named_track("Worker A", 1, parent_track.uuid())?;
-    let worker_b = TrackEventTrack::register_named_track("Worker B", 2, parent_track.uuid())?;
+    // 4. Create Children of the Workspace Root
+    let main_pipeline = TrackEventTrack::register_named_track(
+        "Main Pipeline", 
+        1000, 
+        root_track.uuid()
+    )?;
 
-    track_event_begin!("cat1", "Pipeline Start", |ctx: &mut EventContext| {
-        ctx.set_track(&parent_track);
+    let worker_a = TrackEventTrack::register_named_track(
+        "Worker A", 
+        1001, 
+        main_pipeline.uuid()
+    )?;
+
+    // 5. Emit events
+    track_event_begin!("cat1", "System Initialize", |ctx: &mut EventContext| {
+        ctx.set_track(&root_track);
     });
 
-    track_event_begin!("cat1", "Task A", |ctx: &mut EventContext| {
+    track_event_begin!("cat1", "Pipeline Start", |ctx: &mut EventContext| {
+        ctx.set_track(&main_pipeline);
+    });
+
+    track_event_begin!("cat1", "Data Processing", |ctx: &mut EventContext| {
         ctx.set_track(&worker_a);
     });
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -121,22 +100,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         ctx.set_track(&worker_a);
     });
 
-    track_event_begin!("cat1", "Task B", |ctx: &mut EventContext| {
-        ctx.set_track(&worker_b);
-    });
-    std::thread::sleep(std::time::Duration::from_millis(150));
     track_event_end!("cat1", |ctx: &mut EventContext| {
-        ctx.set_track(&worker_b);
+        ctx.set_track(&main_pipeline);
     });
 
     track_event_end!("cat1", |ctx: &mut EventContext| {
-        ctx.set_track(&parent_track);
+        ctx.set_track(&root_track);
     });
 
-    // 6. Stop and Save Trace
-    println!("Stopping session and saving trace...");
+    // 6. Save Trace
     session.stop_blocking();
-
     let file = Arc::new(Mutex::new(File::create("trace.pftrace")?));
     let file_cloned = Arc::clone(&file);
     session.read_trace_blocking(move |data, _end| {
@@ -145,8 +118,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     file.lock().unwrap().flush()?;
 
-    println!("Success! Trace saved to 'trace.pftrace'.");
-    println!("To view it: Open https://ui.perfetto.dev/ and upload 'trace.pftrace'.");
-
+    println!("Trace saved to 'trace.pftrace'.");
     Ok(())
 }
